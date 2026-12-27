@@ -1,4 +1,7 @@
 {
+  packageArgs ? { },
+}:
+{
   config,
   lib,
   pkgs,
@@ -24,6 +27,42 @@ let
     ]
   );
 
+  freeform =
+    options:
+    lib.mkOption {
+      type = lib.types.submodule {
+        freeformType = lib.types.attrsOf settingsValueType;
+        inherit options;
+      };
+      default = { };
+    };
+
+  opt =
+    type: default:
+    lib.mkOption {
+      inherit type default;
+    };
+
+  settingsOpt = freeform {
+    httpd = freeform {
+      bind_address = opt lib.types.str "127.0.0.1";
+      port = opt lib.types.port 2501;
+      ssl = freeform {
+        enabled = opt (lib.types.nullOr lib.types.bool) null;
+        port = opt (lib.types.nullOr lib.types.port) null;
+      };
+    };
+    logging = freeform {
+      prefix = opt (lib.types.nullOr lib.types.str) null;
+      pcapng_ring = freeform {
+        dir = opt (lib.types.nullOr lib.types.str) null;
+        persist = freeform {
+          dir = opt (lib.types.nullOr lib.types.str) null;
+        };
+      };
+    };
+  };
+
   formatScalar =
     v:
     if lib.isBool v then
@@ -35,7 +74,7 @@ let
     else
       "${v}";
 
-  isNestedAttrs = v: lib.isAttrs v && !(lib.isDerivation v) && !(v ? outPath);
+  isNestedAttrs = v: lib.isAttrs v && !(v ? outPath) && !(v ? __toString);
 
   flattenAttrs =
     prefix: attrs:
@@ -66,48 +105,30 @@ let
         ]
     ) (lib.attrsToList attrs);
 
-  leafEntries = flattenAttrs "" cfg.settings;
+  activeEntries = builtins.filter (e: e.value != null) (flattenAttrs "" cfg.settings);
+  toVals = e: map formatScalar (if lib.isList e.value then e.value else [ e.value ]);
+  hasChars = chars: s: builtins.any (c: lib.hasInfix c s) chars;
 
-  leafMap = builtins.listToAttrs (
-    map (e: {
-      name = e.lowerKey;
-      value = e;
-    }) leafEntries
+  hasInvalidScalar = builtins.any (s: s == "" || hasChars [ "\n" "\r" ] s) (
+    lib.concatMap toVals activeEntries
   );
 
-  hasAnyKey = keys: builtins.any (k: leafMap ? ${k}) keys;
-
-  getFirstValue =
-    keys:
-    let
-      found = lib.findFirst (k: leafMap ? ${k}) null keys;
-    in
-    if found == null then null else leafMap.${found}.value;
-
-  defaultLines =
-    lib.optional (
-      !hasAnyKey [
-        "httpd.bind_address"
-        "httpd_bind_address"
-      ]
-    ) "httpd.bind_address=127.0.0.1"
-    ++ lib.optional (
-      !hasAnyKey [
-        "httpd.port"
-        "httpd_port"
-      ]
-    ) "httpd.port=2501";
-
-  settingLines = lib.concatMap (
+  hasInvalidKey = builtins.any (
     e:
-    if e.value == null then
-      [ ]
-    else
-      let
-        vals = map formatScalar (if lib.isList e.value then e.value else [ e.value ]);
-      in
-      map (v: "${e.key}${e.op}${v}") vals
-  ) leafEntries;
+    e.key == ""
+    || lib.trim e.key != e.key
+    || hasChars [
+      "="
+      "#"
+      "\n"
+      "\r"
+    ] e.key
+  ) activeEntries;
+
+  assignKeys = map (e: e.lowerKey) (builtins.filter (e: e.op == "=") activeEntries);
+  hasDuplicateKeys = builtins.length assignKeys != builtins.length (lib.unique assignKeys);
+
+  settingLines = lib.concatMap (e: map (v: "${e.key}${e.op}${v}") (toVals e)) activeEntries;
 
   # Kismet's configfile.cc breaks on EOF when the final line has no trailing '\n'.
   extraConfFile = pkgs.writeText "kismet_extra.conf" (cfg.extraConfig + "\n");
@@ -118,10 +139,10 @@ let
     ++ lib.optional (cfg.overrideDir != null) "config.opt_override_dir=${cfg.overrideDir}";
 
   siteConf = pkgs.writeText "kismet_site.conf" (
-    lib.concatStringsSep "\n" (defaultLines ++ settingLines ++ overrideLines) + "\n"
+    lib.concatStringsSep "\n" (settingLines ++ overrideLines) + "\n"
   );
 
-  etcDir = pkgs.runCommand "kismet-etc" { } ''
+  etcDir = pkgs.runCommandLocal "kismet-etc" { } ''
     shopt -s nullglob
     mkdir -p $out
     for f in ${cfg.package}/etc/*; do
@@ -130,26 +151,46 @@ let
     ln -sf ${siteConf} $out/kismet_site.conf
   '';
 
-  rawHttpPort = getFirstValue [
-    "httpd.port"
-    "httpd_port"
-  ];
-  httpPort = if rawHttpPort == null then 2501 else rawHttpPort;
+  httpPort = cfg.settings.httpd.port;
+  sslEnabled = cfg.settings.httpd.ssl.enabled == true;
+  sslPort = if cfg.settings.httpd.ssl.port == null then 2502 else cfg.settings.httpd.ssl.port;
 
-  rawSslEnabled = getFirstValue [
-    "httpd.ssl.enabled"
-    "httpd_ssl"
-  ];
-  sslEnabled = rawSslEnabled == true;
+  normPath =
+    p:
+    let
+      s = toString p;
+    in
+    if s == "/" then "/" else lib.removeSuffix "/" s;
+  isUnder = base: p: p == base || lib.hasPrefix "${base}/" p;
+  absPath = p: if p != null && lib.hasPrefix "/" p then normPath p else null;
 
-  rawSslPort = getFirstValue [
-    "httpd.ssl.port"
-    "httpd_ssl_port"
-  ];
-  sslPort = if rawSslPort == null then 2502 else rawSslPort;
+  normDataDir = normPath cfg.dataDir;
+  defaultDataDir = normDataDir == "/var/lib/kismet";
+  logPrefix = absPath cfg.settings.logging.prefix;
 
-  isValidPort = p: lib.isInt p && p >= 1 && p <= 65535;
-  defaultDataDir = cfg.dataDir == "/var/lib/kismet";
+  extraDirs = lib.unique (
+    builtins.filter (p: p != null) [
+      logPrefix
+      (absPath cfg.settings.logging.pcapng_ring.dir)
+      (absPath cfg.settings.logging.pcapng_ring.persist.dir)
+    ]
+  );
+
+  readWritePaths =
+    lib.optional (!defaultDataDir) normDataDir
+    ++ builtins.filter (p: !(isUnder normDataDir p) && !(isUnder "/run/kismet" p)) extraDirs;
+
+  # Kismet refuses to create logging.prefix; external ReadWritePaths also must exist before start.
+  tmpfileDirs = lib.unique (
+    readWritePaths
+    ++ lib.optional (
+      logPrefix != null && logPrefix != normDataDir && !(isUnder "/run/kismet" logPrefix)
+    ) logPrefix
+  );
+
+  needsHome = builtins.any (p: isUnder "/home" p || isUnder "/root" p || isUnder "/run/user" p) (
+    [ normDataDir ] ++ extraDirs
+  );
 
   capabilities = [
     "CAP_NET_ADMIN"
@@ -164,11 +205,16 @@ in
 
     package = lib.mkOption {
       type = lib.types.package;
-      default = pkgs.callPackage ./package.nix { };
+      default =
+        if pkgs.kismet.passthru.fromKismetFlake or false then
+          pkgs.kismet
+        else
+          pkgs.callPackage ./package.nix packageArgs;
       defaultText = lib.literalExpression "pkgs.callPackage ./package.nix { }";
       description = ''
-        The Kismet package to use. Defaults to building from this flake
-        against the system's `pkgs` (respecting `nixpkgs.overlays`).
+        The Kismet package to use. Uses `pkgs.kismet` when provided by this
+        flake's overlay, otherwise builds from this flake against the system's
+        `pkgs` (respecting dependency overlays).
       '';
     };
 
@@ -194,8 +240,9 @@ in
       type = lib.types.bool;
       default = false;
       description = ''
-        Open the firewall for `httpd.port` (default 2501) and, when
-        `httpd.ssl.enabled` is true, `httpd.ssl.port` (default 2502).
+        Open the firewall for `settings.httpd.port` (default 2501) and, when
+        `settings.httpd.ssl.enabled` is true, `settings.httpd.ssl.port` (default 2502).
+        Does not inspect ports overridden via `extraConfig`, `overrideFiles`, or `overrideDir`.
       '';
     };
 
@@ -211,16 +258,14 @@ in
       description = "Optional directory of `*.conf` files loaded via `config.opt_override_dir=` after `overrideFiles`.";
     };
 
-    settings = lib.mkOption {
-      type = lib.types.attrsOf settingsValueType;
-      default = { };
+    settings = settingsOpt // {
       description = ''
         Kismet configuration rendered into `kismet_site.conf`.
         Nested attribute sets flatten with `.`; `_` emits the parent key for
         tree-group roots (`kismet.source.<label> = { _ = "wlan0"; ... }`);
         lists emit repeated `key=val` lines; a trailing `+` emits `+=`;
         `null` omits the key. `httpd.bind_address` defaults to `127.0.0.1`
-        and `httpd.port` defaults to `2501` unless set here.
+        and `httpd.port` defaults to `2501`.
       '';
     };
 
@@ -238,33 +283,38 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = !cfg.openFirewall || isValidPort httpPort;
-        message = "services.kismet.openFirewall requires settings.httpd.port to be an integer TCP port (1-65535)";
+        assertion = !(sslEnabled && httpPort == sslPort);
+        message = "services.kismet.settings.httpd.port and httpd.ssl.port must differ when httpd.ssl.enabled is true";
       }
       {
-        assertion = !cfg.openFirewall || !sslEnabled || isValidPort sslPort;
-        message = "services.kismet.openFirewall requires settings.httpd.ssl.port to be an integer TCP port (1-65535) when httpd.ssl.enabled is true";
+        assertion = !hasInvalidKey;
+        message = "services.kismet.settings keys must be non-empty, trimmed, and free of '=', '#', and line breaks";
+      }
+      {
+        assertion = !hasInvalidScalar;
+        message = "services.kismet.settings values must be non-empty and free of line breaks";
+      }
+      {
+        assertion = !hasDuplicateKeys;
+        message = "services.kismet.settings contains duplicate flattened keys";
       }
     ];
 
     networking.firewall.allowedTCPPorts =
-      lib.optionals (cfg.openFirewall && isValidPort httpPort) [ httpPort ]
-      ++ lib.optionals (cfg.openFirewall && sslEnabled && isValidPort sslPort) [ sslPort ];
+      lib.optional cfg.openFirewall httpPort ++ lib.optional (cfg.openFirewall && sslEnabled) sslPort;
 
-    systemd.tmpfiles.settings = lib.mkIf (!defaultDataDir) {
-      "10-kismet".${cfg.dataDir}.d = {
-        inherit (cfg) user group;
-        mode = "0750";
-      };
+    systemd.tmpfiles.settings = lib.mkIf (tmpfileDirs != [ ]) {
+      "10-kismet" = lib.genAttrs tmpfileDirs (_dir: {
+        d = {
+          inherit (cfg) user group;
+          mode = "0750";
+        };
+      });
     };
 
     systemd.services.kismet = {
       description = "Kismet wireless monitoring service";
-      wants = [ "basic.target" ];
-      after = [
-        "basic.target"
-        "network.target"
-      ];
+      after = [ "network.target" ];
       wantedBy = [ "multi-user.target" ];
 
       serviceConfig = {
@@ -272,15 +322,16 @@ in
         ExecStart = lib.escapeShellArgs [
           "${cfg.package}/bin/kismet"
           "--homedir"
-          cfg.dataDir
+          normDataDir
           "--confdir"
           "${etcDir}"
           "--datadir"
           "${cfg.package}/share"
           "--no-ncurses"
         ];
-        WorkingDirectory = cfg.dataDir;
+        WorkingDirectory = normDataDir;
         Restart = "always";
+        RestartSec = 1;
         KillMode = "mixed";
         TimeoutStopSec = 30;
         User = cfg.user;
@@ -297,26 +348,34 @@ in
         PrivateUsers = false;
         ProtectClock = true;
         ProtectControlGroups = true;
-        ProtectHome = true;
+        ProtectHome = !needsHome;
         ProtectHostname = true;
         ProtectKernelLogs = true;
         ProtectKernelModules = true;
-        # Omit ProtectKernelTunables: capture_linux_wifi writes /sys/.../rfkill*/soft.
+        ProtectKernelTunables = true;
         # Omit MemoryDenyWriteExecute: device_rules.jit uses sljit RW->RX mprotect.
         ProtectProc = "invisible";
         ProtectSystem = "strict";
+        RestrictAddressFamilies = [
+          "AF_INET"
+          "AF_INET6"
+          "AF_UNIX"
+          "AF_NETLINK"
+          "AF_PACKET"
+          "AF_BLUETOOTH"
+        ];
         RestrictNamespaces = true;
+        RestrictRealtime = true;
         RestrictSUIDSGID = true;
+        SystemCallArchitectures = "native";
       }
       // lib.optionalAttrs defaultDataDir {
         StateDirectory = "kismet";
         StateDirectoryMode = "0750";
       }
-      // lib.optionalAttrs (!defaultDataDir) {
-        ReadWritePaths = [ cfg.dataDir ];
+      // lib.optionalAttrs (readWritePaths != [ ]) {
+        ReadWritePaths = readWritePaths;
       };
-
-      unitConfig.StartLimitIntervalSec = 5;
     };
 
     users.groups = lib.mkIf (cfg.group == "kismet") {
@@ -328,7 +387,7 @@ in
         inherit (cfg) group;
         description = "User for running Kismet";
         isSystemUser = true;
-        home = cfg.dataDir;
+        home = normDataDir;
       };
     };
   };

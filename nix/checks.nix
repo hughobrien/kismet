@@ -3,13 +3,18 @@
   pkgs,
   module,
   kismetPackage,
+  kismetCapturePackage,
 }:
 
 let
-  evalModule =
-    extra:
+  dummyKismet = pkgs.runCommandLocal "dummy-kismet" { } "mkdir -p $out/bin $out/etc $out/share";
+
+  evalModuleWithPkgs =
+    customPkgs: extra:
     lib.evalModules {
-      specialArgs = { inherit pkgs; };
+      specialArgs = {
+        pkgs = customPkgs;
+      };
       modules = [
         {
           options = {
@@ -41,16 +46,22 @@ let
         }
         module
         {
-          services.kismet = {
-            enable = true;
-            package = lib.mkDefault (
-              pkgs.runCommand "dummy-kismet" { } "mkdir -p $out/bin $out/etc $out/share"
-            );
-          };
+          services.kismet.enable = true;
         }
         extra
       ];
     };
+
+  evalModule =
+    extra:
+    evalModuleWithPkgs pkgs {
+      imports = [
+        { services.kismet.package = lib.mkDefault dummyKismet; }
+        extra
+      ];
+    };
+
+  allAssertionsPass = eval: lib.all (a: a.assertion) eval.config.assertions;
 
   baseEval = evalModule {
     services.kismet = {
@@ -89,14 +100,89 @@ let
     };
   };
 
+  customPathsEval = evalModule {
+    services.kismet = {
+      dataDir = "/srv/kismet/";
+      settings.logging = {
+        prefix = "/var/log/kismet";
+        pcapng_ring = {
+          dir = "/run/kismet/ring";
+          persist.dir = "/srv/captures";
+        };
+      };
+    };
+  };
+
+  homeDataDirEval = evalModule {
+    services.kismet.dataDir = "/home/kismet";
+  };
+
+  overlaidDummy = dummyKismet // {
+    passthru.fromKismetFlake = true;
+  };
+  overlayEval = evalModuleWithPkgs (pkgs // { kismet = overlaidDummy; }) { };
+
+  badSamePortEval = evalModule {
+    services.kismet.settings.httpd = {
+      port = 2501;
+      ssl = {
+        enabled = true;
+        port = 2501;
+      };
+    };
+  };
+
+  badEmptyValEval = evalModule {
+    services.kismet.settings.foo = "";
+  };
+
+  badNewlineEval = evalModule {
+    services.kismet.settings.foo = "bar\nbaz=1";
+  };
+
+  badTopUnderscoreEval = evalModule {
+    services.kismet.settings._ = "bad";
+  };
+
+  badDupKeyEval = evalModule {
+    services.kismet.settings."httpd.bind_address" = "0.0.0.0";
+  };
+
   moduleEvalCheck =
+    assert allAssertionsPass baseEval;
+    assert allAssertionsPass sslEval;
+    assert allAssertionsPass customPathsEval;
+    assert allAssertionsPass homeDataDirEval;
+    assert allAssertionsPass overlayEval;
+    assert !allAssertionsPass badSamePortEval;
+    assert !allAssertionsPass badEmptyValEval;
+    assert !allAssertionsPass badNewlineEval;
+    assert !allAssertionsPass badTopUnderscoreEval;
+    assert !allAssertionsPass badDupKeyEval;
     assert baseEval.config.networking.firewall.allowedTCPPorts == [ 2501 ];
+    assert baseEval.config.systemd.services.kismet.serviceConfig.ProtectHome == true;
+    assert baseEval.config.systemd.services.kismet.serviceConfig.ProtectKernelTunables == true;
     assert
       sslEval.config.networking.firewall.allowedTCPPorts == [
         2501
         2502
       ];
-    pkgs.runCommand "kismet-module-eval"
+    assert
+      customPathsEval.config.systemd.services.kismet.serviceConfig.ReadWritePaths == [
+        "/srv/kismet"
+        "/var/log/kismet"
+        "/srv/captures"
+      ];
+    assert !(customPathsEval.config.systemd.services.kismet.serviceConfig ? StateDirectory);
+    assert
+      builtins.attrNames customPathsEval.config.systemd.tmpfiles.settings."10-kismet" == [
+        "/srv/captures"
+        "/srv/kismet"
+        "/var/log/kismet"
+      ];
+    assert homeDataDirEval.config.systemd.services.kismet.serviceConfig.ProtectHome == false;
+    assert overlayEval.config.services.kismet.package == overlaidDummy;
+    pkgs.runCommandLocal "kismet-module-eval"
       {
         baseExecStart = baseEval.config.systemd.services.kismet.serviceConfig.ExecStart;
       }
@@ -119,6 +205,7 @@ let
         grep -Fx 'logging.kismetdb.packet_filter=BTLE,any,AA:BB:CC:DD:EE:FF,block' "$site"
         grep -Fx 'logging.kismetdb.packet_filter=BTLE,any,11:22:33:44:55:66,block' "$site"
         ! grep -q 'omitted_opt' "$site"
+        ! grep -q 'httpd.ssl' "$site"
 
         extra_line="$(grep '^config\.opt_override=/nix/store/.*kismet_extra\.conf$' "$site")"
         extra_path="''${extra_line#config.opt_override=}"
@@ -161,7 +248,10 @@ let
             description = "from-settings";
           };
           dot11.hide_data = true;
-          logging.kismetdb.commit_interval = 30;
+          logging = {
+            prefix = "/var/lib/kismet/logs";
+            kismetdb.commit_interval = 30;
+          };
         };
         extraConfig = "kismet.server.description=from-extra-config";
       };
@@ -179,6 +269,7 @@ let
       assert "CONFIGERROR" not in logs, f"CONFIGERROR found:\n{logs}"
       assert "Illegal config option" not in logs, f"Illegal config option found:\n{logs}"
       assert "device rule(s), evaluated by the JIT" in logs, f"device rules/JIT did not load:\n{logs}"
+      machine.succeed("test -d /var/lib/kismet/logs")
 
       machine.succeed(
           "install -o kismet -g kismet -m 0600 /dev/null /var/lib/kismet/.kismet/kismet_httpd.conf",
@@ -214,4 +305,5 @@ in
 }
 // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
   nixos-test = nixosTest;
+  kismet-capture = kismetCapturePackage;
 }

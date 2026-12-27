@@ -13,46 +13,63 @@
         "x86_64-linux"
         "aarch64-linux"
       ];
-      allSystems = [
-        "x86_64-linux"
-        "aarch64-linux"
-        "aarch64-darwin"
-      ];
-      forSystems = systems: f: lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      allSystems = linuxSystems ++ [ "aarch64-darwin" ];
+      forSystems = systems: f: lib.genAttrs systems (system: f system nixpkgs.legacyPackages.${system});
+
+      lastModifiedDate = self.lastModifiedDate or "19700101000000";
+      y = builtins.substring 0 4 lastModifiedDate;
+      m = builtins.substring 4 2 lastModifiedDate;
+      d = builtins.substring 6 2 lastModifiedDate;
+      H = builtins.substring 8 2 lastModifiedDate;
+      M = builtins.substring 10 2 lastModifiedDate;
+      S = builtins.substring 12 2 lastModifiedDate;
+
+      packageArgs = {
+        rev = self.shortRev or "dirty";
+        versionDate = "${y}-${m}-${d}";
+        buildDate = "${y}-${m}-${d}T${H}:${M}:${S}Z";
+      };
+
+      mkKismet = pkgs: extraArgs: pkgs.callPackage ./nix/package.nix (packageArgs // extraArgs);
     in
     {
       packages = forSystems linuxSystems (
-        pkgs:
+        _system: pkgs:
         let
-          kismet = pkgs.callPackage ./nix/package.nix { };
+          kismet = mkKismet pkgs { };
         in
         {
           inherit kismet;
+          kismet-capture = mkKismet pkgs { captureToolsOnly = true; };
           default = kismet;
         }
       );
 
       overlays.default = final: _prev: {
-        kismet = final.callPackage ./nix/package.nix { };
+        kismet = mkKismet final { };
+        kismet-capture = mkKismet final { captureToolsOnly = true; };
       };
 
       nixosModules = {
-        kismet = import ./nix/module.nix;
+        kismet = import ./nix/module.nix { inherit packageArgs; };
         default = self.nixosModules.kismet;
       };
 
-      devShells = forSystems linuxSystems (pkgs: {
-        default = pkgs.mkShell {
-          inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.kismet ];
-        };
-      });
+      devShells = forSystems linuxSystems (
+        system: pkgs: {
+          default = pkgs.mkShell {
+            inputsFrom = [ self.packages.${system}.kismet ];
+          };
+        }
+      );
 
       checks = forSystems allSystems (
-        pkgs:
+        system: pkgs:
         import ./nix/checks.nix {
           inherit lib pkgs;
           module = self.nixosModules.kismet;
-          kismetPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.kismet or null;
+          kismetPackage = self.packages.${system}.kismet or null;
+          kismetCapturePackage = self.packages.${system}.kismet-capture or null;
         }
       );
     };
