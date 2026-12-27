@@ -55,6 +55,8 @@ int kis_dlt_btle_radio::handle_packet(const std::shared_ptr<kis_packet>& in_pack
     // const uint16_t btle_rf_flag_reference_access_valid = (1 << 5);
     const uint16_t btle_rf_crc_checked = (1 << 10);
     const uint16_t btle_rf_crc_valid = (1 << 11);
+    const uint16_t btle_rf_phy_shift = 14;
+    const uint16_t btle_rf_phy_coded = 2;
 
     if (in_pack->has(pack_comp_decap)) {
         return 1;
@@ -117,7 +119,18 @@ int kis_dlt_btle_radio::handle_packet(const std::shared_ptr<kis_packet>& in_pack
     // TODO handle dewhitening
 
     auto decapchunk = std::make_shared<kis_datachunk>();
-    decapchunk->set_data(linkchunk->substr(sizeof(btle_rf), linkchunk->length() - sizeof(btle_rf)));
+    const auto payload = linkchunk->substr(sizeof(btle_rf), linkchunk->length() - sizeof(btle_rf));
+    if (((flags >> btle_rf_phy_shift) & 0x03) == btle_rf_phy_coded && payload.length() >= 5) {
+        // DLT 256 keeps the 1-byte Coding Indicator after the 4-byte Access Address;
+        // DLT 251 (bluetooth_btle::parse) expects AA immediately followed by the PDU header.
+        std::string decap;
+        decap.reserve(payload.length() - 1);
+        decap.append(payload.data(), 4);
+        decap.append(payload.data() + 5, payload.length() - 5);
+        decapchunk->copy_raw_data(decap);
+    } else {
+        decapchunk->set_data(payload);
+    }
     decapchunk->dlt = KDLT_BLUETOOTH_LE_LL;
     in_pack->insert(pack_comp_decap, decapchunk);
 
