@@ -35,36 +35,6 @@ let
     else
       "${v}";
 
-  hasEdgeWhitespace =
-    s: lib.hasPrefix " " s || lib.hasSuffix " " s || lib.hasPrefix "\t" s || lib.hasSuffix "\t" s;
-
-  hasLineBreak = s: lib.hasInfix "\n" s || lib.hasInfix "\r" s;
-
-  # Mirrors Kismet's config_file::line_safe() in configfile.cc.
-  validateLine =
-    key: op: val:
-    lib.optional (key == "") "services.kismet.settings: empty config key"
-    ++ lib.optional (val == "") "services.kismet.settings: empty value for '${key}' (use null to omit)"
-    ++ lib.optional (lib.hasInfix "=" key) "services.kismet.settings: key '${key}' cannot contain '='"
-    ++ lib.optional (lib.hasPrefix "#" key) "services.kismet.settings: key '${key}' cannot start with '#'"
-    ++ lib.optional (lib.hasSuffix "+" key) "services.kismet.settings: key '${key}' cannot end with '+'"
-    ++ lib.optional (hasEdgeWhitespace key) "services.kismet.settings: key '${key}' cannot have leading or trailing whitespace"
-    ++ lib.optional (hasEdgeWhitespace val) "services.kismet.settings: value for '${key}' cannot have leading or trailing whitespace"
-    ++ lib.optional (hasLineBreak key) "services.kismet.settings: key '${key}' cannot contain line breaks"
-    ++ lib.optional (hasLineBreak val) "services.kismet.settings: value for '${key}' cannot contain line breaks"
-    ++ lib.optional (
-      builtins.stringLength key + builtins.stringLength op + builtins.stringLength val + 1 >= 8192
-    ) "services.kismet.settings: line for '${key}' exceeds Kismet's 8191-byte limit";
-
-  validatePathDirective =
-    optName: val:
-    lib.optional (val == "") "services.kismet.${optName}: path cannot be empty"
-    ++ lib.optional (hasEdgeWhitespace val) "services.kismet.${optName}: path '${val}' cannot have leading or trailing whitespace"
-    ++ lib.optional (hasLineBreak val) "services.kismet.${optName}: path '${val}' cannot contain line breaks"
-    ++ lib.optional (
-      builtins.stringLength val >= 8160
-    ) "services.kismet.${optName}: path '${val}' exceeds Kismet's line length limit";
-
   isNestedAttrs = v: lib.isAttrs v && !(lib.isDerivation v) && !(v ? outPath);
 
   flattenAttrs =
@@ -72,77 +42,31 @@ let
     lib.concatMap (
       { name, value }:
       let
-        isRoot = name == "_";
         fullKey =
-          if isRoot then
+          if name == "_" then
             prefix
           else if prefix == "" then
             name
           else
             "${prefix}.${name}";
       in
-      if name == "" then
-        [
-          {
-            error = "services.kismet.settings: empty attribute name${
-              lib.optionalString (prefix != "") " under '${prefix}'"
-            }";
-          }
-        ]
-      else if isRoot && prefix == "" then
-        [
-          {
-            error = "services.kismet.settings: '_' is only valid inside a nested attribute set";
-          }
-        ]
-      else if isNestedAttrs value then
-        if isRoot then
-          [
-            {
-              error = "services.kismet.settings: '_' under '${prefix}' must be a scalar or list, not an attribute set";
-            }
-          ]
-        else if lib.hasSuffix "+" name then
-          [
-            {
-              error = "services.kismet.settings: '+' append suffix on '${fullKey}' is only valid on leaf keys";
-            }
-          ]
-        else
-          flattenAttrs fullKey value
+      if isNestedAttrs value then
+        flattenAttrs fullKey value
       else
         let
           isAppend = lib.hasSuffix "+" fullKey;
           key = if isAppend then lib.removeSuffix "+" fullKey else fullKey;
-          op = if isAppend then "+=" else "=";
-          lowerKey = lib.toLower key;
         in
         [
           {
-            inherit
-              fullKey
-              key
-              lowerKey
-              op
-              value
-              ;
+            inherit key value;
+            lowerKey = lib.toLower key;
+            op = if isAppend then "+=" else "=";
           }
         ]
     ) (lib.attrsToList attrs);
 
-  rawEntries = flattenAttrs "" cfg.settings;
-  structuralErrors = map (e: e.error) (builtins.filter (e: e ? error) rawEntries);
-  leafEntries = builtins.filter (e: !(e ? error)) rawEntries;
-
-  groupedByLower = builtins.groupBy (e: e.lowerKey) leafEntries;
-  duplicateErrors = lib.concatMap (
-    { name, value }:
-    lib.optional (builtins.length value > 1) (
-      "services.kismet.settings: duplicate key '${name}' (from ${
-        lib.concatMapStringsSep ", " (e: "'${e.fullKey}'") value
-      })"
-    )
-  ) (lib.attrsToList groupedByLower);
+  leafEntries = flattenAttrs "" cfg.settings;
 
   leafMap = builtins.listToAttrs (
     map (e: {
@@ -174,21 +98,6 @@ let
       ]
     ) "httpd.port=2501";
 
-  lineValidationErrors = lib.concatMap (
-    e:
-    if e.value == null then
-      [ ]
-    else
-      let
-        vals = map formatScalar (if lib.isList e.value then e.value else [ e.value ]);
-      in
-      lib.concatMap (v: validateLine e.key e.op v) vals
-  ) leafEntries;
-
-  overrideValidationErrors =
-    lib.concatMap (validatePathDirective "overrideFiles") cfg.overrideFiles
-    ++ lib.optionals (cfg.overrideDir != null) (validatePathDirective "overrideDir" cfg.overrideDir);
-
   settingLines = lib.concatMap (
     e:
     if e.value == null then
@@ -208,9 +117,9 @@ let
     ++ map (f: "config.opt_override=${f}") cfg.overrideFiles
     ++ lib.optional (cfg.overrideDir != null) "config.opt_override_dir=${cfg.overrideDir}";
 
-  siteConfText = lib.concatStringsSep "\n" (defaultLines ++ settingLines ++ overrideLines) + "\n";
-
-  siteConf = pkgs.writeText "kismet_site.conf" siteConfText;
+  siteConf = pkgs.writeText "kismet_site.conf" (
+    lib.concatStringsSep "\n" (defaultLines ++ settingLines ++ overrideLines) + "\n"
+  );
 
   etcDir = pkgs.runCommand "kismet-etc" { } ''
     shopt -s nullglob
@@ -240,10 +149,6 @@ let
   sslPort = if rawSslPort == null then 2502 else rawSslPort;
 
   isValidPort = p: lib.isInt p && p >= 1 && p <= 65535;
-
-  allValidationErrors =
-    structuralErrors ++ duplicateErrors ++ lineValidationErrors ++ overrideValidationErrors;
-
   defaultDataDir = cfg.dataDir == "/var/lib/kismet";
 
   capabilities = [
@@ -282,11 +187,7 @@ in
     dataDir = lib.mkOption {
       type = lib.types.path;
       default = "/var/lib/kismet";
-      description = ''
-        Kismet home and working directory (`--homedir` / `%h`).
-        Runtime state (such as `%h/.kismet/kismet_httpd.conf` and `session.db`)
-        and default logs (`logging.prefix=./`) are written here.
-      '';
+      description = "Kismet home and working directory (`--homedir` / `%h`).";
     };
 
     openFirewall = lib.mkOption {
@@ -295,31 +196,19 @@ in
       description = ''
         Open the firewall for `httpd.port` (default 2501) and, when
         `httpd.ssl.enabled` is true, `httpd.ssl.port` (default 2502).
-        Only inspects ports configured in `settings`, not `extraConfig`
-        or out-of-tree overrides.
       '';
     };
 
     overrideFiles = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
-      example = [ "/run/secrets/kismet.conf" ];
-      description = ''
-        Optional out-of-tree config files loaded via `config.opt_override=`
-        after `settings` and `extraConfig` (e.g. secret files or host-local
-        position overrides owned by root and readable by the Kismet group).
-      '';
+      description = "Optional out-of-tree config files loaded via `config.opt_override=` after `settings` and `extraConfig`.";
     };
 
     overrideDir = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      example = "/etc/kismet/site.d";
-      description = ''
-        Optional directory of `*.conf` override files loaded via
-        `config.opt_override_dir=` in natural order after `settings`,
-        `extraConfig`, and `overrideFiles`.
-      '';
+      description = "Optional directory of `*.conf` files loaded via `config.opt_override_dir=` after `overrideFiles`.";
     };
 
     settings = lib.mkOption {
@@ -327,36 +216,11 @@ in
       default = { };
       description = ''
         Kismet configuration rendered into `kismet_site.conf`.
-
-        - Nested attribute sets flatten to dotted Kismet option names
-          (e.g. `dot11.hide_data = true`).
-        - Inside a nested attribute set, `_` emits the parent key itself,
-          matching Kismet's tree-group syntax (e.g.
-          `kismet.source.iwl7260 = { _ = "wlp2s0"; type = "linuxwifi"; }`).
-          Note that emitting `kismet.source.<label>=<iface>` also sets
-          `name=<label>` unless overridden.
-        - Lists emit repeated `key=val` lines (for multi-value keys such as
-          `logging.types` or `logging.kismetdb.packet_filter`). Comma-separated
-          single values such as `channels` should be plain strings.
-        - A leaf key ending in `+` emits `+=` (e.g. `logging."types+" = "pcapng_ring"`).
-        - `null` omits the key.
-        - Unless set here, `httpd.bind_address` defaults to `127.0.0.1` and
-          `httpd.port` defaults to `2501`.
-      '';
-      example = lib.literalExpression ''
-        {
-          kismet = {
-            server.name = "scanner";
-            source.wlan0 = {
-              _ = "wlan0";
-              type = "linuxwifi";
-              band24ghz = true;
-            };
-          };
-          httpd.bind_address = "0.0.0.0";
-          dot11.hide_data = true;
-          logging.kismetdb.commit_interval = 60;
-        }
+        Nested attribute sets flatten with `.`; `_` emits the parent key for
+        tree-group roots (`kismet.source.<label> = { _ = "wlan0"; ... }`);
+        lists emit repeated `key=val` lines; a trailing `+` emits `+=`;
+        `null` omits the key. `httpd.bind_address` defaults to `127.0.0.1`
+        and `httpd.port` defaults to `2501` unless set here.
       '';
     };
 
@@ -365,34 +229,23 @@ in
       default = "";
       description = ''
         Raw Kismet configuration loaded via `config.opt_override=` after
-        `settings` (and before `overrideFiles` / `overrideDir`).
-        Because Kismet loads this as an override file, plain `key=val` lines
-        replace keys and tree groups defined in `settings`; use `key+=val`
-        to append to multi-value options.
+        `settings`. Plain `key=val` lines replace keys/groups from `settings`;
+        use `key+=val` to append.
       '';
     };
   };
 
   config = lib.mkIf cfg.enable {
-    assertions =
-      map (msg: {
-        assertion = false;
-        message = msg;
-      }) allValidationErrors
-      ++ [
-        {
-          assertion = !cfg.openFirewall || isValidPort httpPort;
-          message = "services.kismet.openFirewall requires settings.httpd.port to be an integer TCP port (1-65535)";
-        }
-        {
-          assertion = !cfg.openFirewall || rawSslEnabled == null || lib.isBool rawSslEnabled;
-          message = "services.kismet.openFirewall requires settings.httpd.ssl.enabled to be a boolean";
-        }
-        {
-          assertion = !cfg.openFirewall || !sslEnabled || isValidPort sslPort;
-          message = "services.kismet.openFirewall requires settings.httpd.ssl.port to be an integer TCP port (1-65535) when httpd.ssl.enabled is true";
-        }
-      ];
+    assertions = [
+      {
+        assertion = !cfg.openFirewall || isValidPort httpPort;
+        message = "services.kismet.openFirewall requires settings.httpd.port to be an integer TCP port (1-65535)";
+      }
+      {
+        assertion = !cfg.openFirewall || !sslEnabled || isValidPort sslPort;
+        message = "services.kismet.openFirewall requires settings.httpd.ssl.port to be an integer TCP port (1-65535) when httpd.ssl.enabled is true";
+      }
+    ];
 
     networking.firewall.allowedTCPPorts =
       lib.optionals (cfg.openFirewall && isValidPort httpPort) [ httpPort ]
