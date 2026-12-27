@@ -595,6 +595,79 @@ static void test_open_oom(void) {
     printf("open: %d allocation failures checked\n", n - 1);
 }
 
+#if defined(BAUD_NRF51822)
+static void expect_nrf_scan_cmd(const char *opts, uint8_t want_flags) {
+    int mfd, sfd;
+    char name[256], def[512], msg[STATUS_MAX];
+    kis_capture_handler_t caph;
+    local_t local;
+    cf_params_interface_t *iface = NULL;
+    cf_params_spectrum_t *spec = NULL;
+    char *uuid = NULL;
+    uint32_t dlt = 0;
+    uint8_t got[32];
+    ssize_t n;
+    int r;
+
+    if (openpty(&mfd, &sfd, name, NULL, NULL) < 0) {
+        fprintf(stderr, "FAIL openpty for nrf scan test\n");
+        failures++;
+        return;
+    }
+
+    memset(&caph, 0, sizeof(caph));
+    memset(&local, 0, sizeof(local));
+    local.fd = -1;
+    caph.userdata = &local;
+
+    snprintf(def, sizeof(def), HELPER ":device=%s%s", name, opts);
+    msg[0] = 0;
+    r = open_callback(&caph, 0, def, msg, &dlt, &uuid, &iface, &spec);
+
+    if (r <= 0 || local.fd < 0) {
+        fprintf(stderr, "FAIL nrf open '%s': r=%d msg=%s\n", opts, r, msg);
+        failures++;
+    } else {
+        const uint8_t want[9] = {
+            SLIP_START, NRF_HEADER_LEN, 1, 0x01, 0x00, 0x00, REQ_SCAN_CONT, want_flags, SLIP_END
+        };
+        struct pollfd pfd = { .fd = mfd, .events = POLLIN };
+        n = (poll(&pfd, 1, 200) > 0) ? read(mfd, got, sizeof(got)) : -1;
+        if (n != (ssize_t) sizeof(want) || memcmp(got, want, sizeof(want)) != 0) {
+            fprintf(stderr, "FAIL nrf REQ_SCAN_CONT '%s': got %zd bytes (flags want 0x%02x)\n",
+                    opts, n, want_flags);
+            failures++;
+        }
+        close(local.fd);
+    }
+
+    if (iface != NULL)
+        cf_params_interface_free(iface);
+    if (spec != NULL)
+        cf_params_spectrum_free(spec);
+    free(uuid);
+    free(local.interface);
+    free(local.name);
+    close(sfd);
+    close(mfd);
+}
+
+static void test_nrf_options(void) {
+    expect_nrf_scan_cmd("", 0x00);
+    expect_nrf_scan_cmd(",auxadv=true", NRF_SCAN_FIND_AUX);
+    expect_nrf_scan_cmd(",auxadv=TRUE,scan_rsp=true", NRF_SCAN_FIND_AUX | NRF_SCAN_FIND_SCAN_RSP);
+    expect_nrf_scan_cmd(",auxadv=true,scan_rsp=false,coded=true", NRF_SCAN_FIND_AUX | NRF_SCAN_CODED);
+    /* Unrelated stray token must not fail open with a false auxadv=/scan_rsp=/coded= error */
+    expect_nrf_scan_cmd(",auxadv=true,straytok", NRF_SCAN_FIND_AUX);
+
+    expect_refused("auxadv", "yes", "auxadv");
+    expect_refused("auxadv", "t", "auxadv");
+    expect_refused("auxadv", "", "auxadv");
+    expect_refused("scan_rsp", "1", "scan_rsp");
+    expect_refused("coded", "banana", "coded");
+}
+#endif
+
 static void test_open(void) {
     expect_not_tty();
     expect_speed("", D_BAUDRATE);
@@ -610,6 +683,9 @@ static void test_open(void) {
     expect_reject_quiet();
 #if defined(BAUD_CATSNIFFER) || defined(BAUD_SNIFFLE)
     test_channel();
+#endif
+#if defined(BAUD_NRF51822)
+    test_nrf_options();
 #endif
     test_open_oom();
 }
