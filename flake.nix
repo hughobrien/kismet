@@ -25,7 +25,7 @@
       S = builtins.substring 12 2 lastModifiedDate;
 
       packageArgs = {
-        rev = self.shortRev or "dirty";
+        rev = self.shortRev or self.dirtyShortRev or "dirty";
         versionDate = "${y}-${m}-${d}";
         buildDate = "${y}-${m}-${d}T${H}:${M}:${S}Z";
       };

@@ -4,6 +4,8 @@
   autoreconfHook,
   elfutils,
   glib,
+  libbladeRF,
+  libbtbb,
   libcap,
   libnl,
   libpcap,
@@ -15,21 +17,23 @@
   openssl,
   pcre2,
   pkg-config,
-  protobuf,
   rtl-sdr-blog,
   sqlite,
+  ubertooth,
   xz,
   zlib,
   zstd,
   captureToolsOnly ? false,
   withNetworkManager ? false,
   withSensors ? true,
-  withProtobuf ? false,
   rev ? "nix",
   versionDate ? "1970-01-01",
   buildDate ? "1970-01-01T00:00:00Z",
 }:
 
+let
+  enableSensors = !captureToolsOnly && withSensors;
+in
 stdenv.mkDerivation (
   {
     pname = if captureToolsOnly then "kismet-capture" else "kismet";
@@ -51,20 +55,20 @@ stdenv.mkDerivation (
     nativeBuildInputs = [
       autoreconfHook
       pkg-config
-    ]
-    ++ lib.optionals withProtobuf [
-      protobuf
     ];
 
     buildInputs = [
+      libbladeRF
+      libbtbb
       libcap
       libnl
       libpcap
       libusb1
       libwebsockets
-      openssl
+      openssl # included by libwebsockets.h
       rtl-sdr-blog
       sqlite
+      ubertooth
       xz
       zlib
       zstd
@@ -74,22 +78,20 @@ stdenv.mkDerivation (
       mosquitto
       pcre2
     ]
-    ++ lib.optionals (!captureToolsOnly && withSensors) [
+    ++ lib.optionals enableSensors [
       lm_sensors
     ]
     ++ lib.optionals withNetworkManager [
       networkmanager
       glib
-    ]
-    ++ lib.optionals withProtobuf [
-      protobuf
     ];
 
     configureFlags = [
       (lib.enableFeature captureToolsOnly "capture-tools-only")
+      "--enable-bladerf"
+      "--enable-wifi-coconut"
       (lib.enableFeature withNetworkManager "libnm")
-      (lib.enableFeature (!captureToolsOnly && withSensors) "lmsensors")
-      (lib.enableFeature withProtobuf "protobuf")
+      (lib.enableFeature enableSensors "lmsensors")
     ]
     ++ lib.optional captureToolsOnly "--disable-mosquitto"
     ++ lib.optional (!captureToolsOnly) "--enable-require-pcre2";
@@ -99,6 +101,15 @@ stdenv.mkDerivation (
           -e 's/-g $(INSTGRP)//' \
           -i Makefile
       ./tools/mkversion.sh ${lib.escapeShellArg buildDate} ${lib.escapeShellArg versionDate} ${lib.escapeShellArg rev}
+    '';
+
+    # Drop vendored redistributable firmware blobs (userspace-wifi/mm8108/coconut);
+    # NixOS provides system firmware via /sys/module/firmware_class/parameters/path.
+    postInstall = lib.optionalString (!captureToolsOnly) ''
+      rm -rf "$out/share/kismet/firmware"
+      if [ -f "$out/share/kismet/zigbee900/zigbee900_live_rx.py" ]; then
+        chmod +x "$out/share/kismet/zigbee900/zigbee900_live_rx.py"
+      fi
     '';
 
     enableParallelBuilding = true;
@@ -133,14 +144,9 @@ stdenv.mkDerivation (
       done
       if [ -x capture_userspace_usb_wifi/kismet_cap_usbwifi_modeswitch ]; then
         install -m 555 capture_userspace_usb_wifi/kismet_cap_usbwifi_modeswitch "$out/bin/kismet_cap_usbwifi_modeswitch"
-        mkdir -p "$out/share/kismet/firmware"
-        for f in mediatek rtw88 rtw89 mt7662.bin mt7662_rom_patch.bin; do
-          cp -R "capture_userspace_usb_wifi/userspace-wifi/firmware/$f" "$out/share/kismet/firmware/"
-        done
       fi
-      if [ -x capture_morse_mm8108_usb_halow/kismet_cap_mm8108_halow ]; then
-        mkdir -p "$out/share/kismet/firmware/morse"
-        cp -R capture_userspace_usb_wifi/userspace-wifi/firmware/morse/* "$out/share/kismet/firmware/morse/"
+      if [ -f capture_sdr_zigbee900/zigbee900_live_rx.py ]; then
+        install -Dm755 capture_sdr_zigbee900/zigbee900_live_rx.py "$out/share/kismet/zigbee900/zigbee900_live_rx.py"
       fi
       runHook postInstall
     '';

@@ -103,18 +103,25 @@ let
   customPathsEval = evalModule {
     services.kismet = {
       dataDir = "/srv/kismet/";
-      settings.logging = {
-        prefix = "/var/log/kismet";
-        pcapng_ring = {
-          dir = "/run/kismet/ring";
-          persist.dir = "/srv/captures";
+      settings = {
+        httpd.ssl.dir = "/srv/kismet-tls";
+        logging = {
+          prefix = "/var/log/kismet";
+          pcapng_ring = {
+            dir = "/run/kismet/ring";
+            persist.dir = "/srv/captures";
+          };
         };
       };
     };
   };
 
-  homeDataDirEval = evalModule {
-    services.kismet.dataDir = "/home/kismet";
+  expandedHomePrefixEval = evalModule {
+    services.kismet.settings.logging.prefix = "%h/logs";
+  };
+
+  homeOverrideEval = evalModule {
+    services.kismet.overrideFiles = [ "/home/alice/kismet-secret.conf" ];
   };
 
   overlaidDummy = dummyKismet // {
@@ -136,6 +143,10 @@ let
     services.kismet.settings.foo = "";
   };
 
+  badWhitespaceValEval = evalModule {
+    services.kismet.settings.foo = "   ";
+  };
+
   badNewlineEval = evalModule {
     services.kismet.settings.foo = "bar\nbaz=1";
   };
@@ -144,21 +155,33 @@ let
     services.kismet.settings._ = "bad";
   };
 
-  badDupKeyEval = evalModule {
-    services.kismet.settings."httpd.bind_address" = "0.0.0.0";
+  badDoublePlusEval = evalModule {
+    services.kismet.settings."foo++" = "bar";
+  };
+
+  badDottedKeyEval = evalModule {
+    services.kismet.settings."logging.prefix" = "/var/log/kismet";
+  };
+
+  badOverrideNewlineEval = evalModule {
+    services.kismet.overrideFiles = [ "/run/secrets/a.conf\nhttpd.port=1" ];
   };
 
   moduleEvalCheck =
     assert allAssertionsPass baseEval;
     assert allAssertionsPass sslEval;
     assert allAssertionsPass customPathsEval;
-    assert allAssertionsPass homeDataDirEval;
+    assert allAssertionsPass expandedHomePrefixEval;
+    assert allAssertionsPass homeOverrideEval;
     assert allAssertionsPass overlayEval;
     assert !allAssertionsPass badSamePortEval;
     assert !allAssertionsPass badEmptyValEval;
+    assert !allAssertionsPass badWhitespaceValEval;
     assert !allAssertionsPass badNewlineEval;
     assert !allAssertionsPass badTopUnderscoreEval;
-    assert !allAssertionsPass badDupKeyEval;
+    assert !allAssertionsPass badDoublePlusEval;
+    assert !allAssertionsPass badDottedKeyEval;
+    assert !allAssertionsPass badOverrideNewlineEval;
     assert baseEval.config.networking.firewall.allowedTCPPorts == [ 2501 ];
     assert baseEval.config.systemd.services.kismet.serviceConfig.ProtectHome == true;
     assert baseEval.config.systemd.services.kismet.serviceConfig.ProtectKernelTunables == true;
@@ -172,15 +195,19 @@ let
         "/srv/kismet"
         "/var/log/kismet"
         "/srv/captures"
+        "/srv/kismet-tls"
       ];
     assert !(customPathsEval.config.systemd.services.kismet.serviceConfig ? StateDirectory);
+    # External dirs must NOT be chowned via tmpfiles `d`; only non-default dataDir is created.
     assert
       builtins.attrNames customPathsEval.config.systemd.tmpfiles.settings."10-kismet" == [
-        "/srv/captures"
         "/srv/kismet"
-        "/var/log/kismet"
       ];
-    assert homeDataDirEval.config.systemd.services.kismet.serviceConfig.ProtectHome == false;
+    assert
+      builtins.attrNames expandedHomePrefixEval.config.systemd.tmpfiles.settings."10-kismet" == [
+        "/var/lib/kismet/logs"
+      ];
+    assert homeOverrideEval.config.systemd.services.kismet.serviceConfig.ProtectHome == false;
     assert overlayEval.config.services.kismet.package == overlaidDummy;
     pkgs.runCommandLocal "kismet-module-eval"
       {
@@ -221,6 +248,24 @@ let
 
         touch $out
       '';
+
+  kismetCaptureCheck = pkgs.runCommandLocal "kismet-capture-check" { } ''
+    for bin in \
+      kismet_cap_linux_wifi \
+      kismet_cap_ubertooth_one \
+      kismet_cap_bladerf_wiphy \
+      kismet_cap_hak5_wifi_coconut \
+      kismet_cap_usbwifi \
+      kismet_cap_usbwifi_modeswitch \
+      kismet_cap_mm8108_halow \
+      kismet_cap_sdr_rtl433 \
+      kismet_cap_sdr_zigbee900; do
+      test -x "${kismetCapturePackage}/bin/$bin"
+    done
+    test -x "${kismetCapturePackage}/share/kismet/zigbee900/zigbee900_live_rx.py"
+    test ! -e "${kismetCapturePackage}/share/kismet/firmware"
+    touch $out
+  '';
 
   nixosTest = pkgs.testers.runNixOSTest {
     name = "kismet-module";
@@ -270,6 +315,8 @@ let
       assert "Illegal config option" not in logs, f"Illegal config option found:\n{logs}"
       assert "device rule(s), evaluated by the JIT" in logs, f"device rules/JIT did not load:\n{logs}"
       machine.succeed("test -d /var/lib/kismet/logs")
+      machine.succeed("test ! -e ${kismetPackage}/share/kismet/firmware")
+      machine.succeed("test -x ${kismetPackage}/share/kismet/zigbee900/zigbee900_live_rx.py")
 
       machine.succeed(
           "install -o kismet -g kismet -m 0600 /dev/null /var/lib/kismet/.kismet/kismet_httpd.conf",
@@ -305,5 +352,5 @@ in
 }
 // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
   nixos-test = nixosTest;
-  kismet-capture = kismetCapturePackage;
+  kismet-capture = kismetCaptureCheck;
 }

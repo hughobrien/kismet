@@ -43,26 +43,6 @@ let
       inherit type default;
     };
 
-  settingsOpt = freeform {
-    httpd = freeform {
-      bind_address = opt lib.types.str "127.0.0.1";
-      port = opt lib.types.port 2501;
-      ssl = freeform {
-        enabled = opt (lib.types.nullOr lib.types.bool) null;
-        port = opt (lib.types.nullOr lib.types.port) null;
-      };
-    };
-    logging = freeform {
-      prefix = opt (lib.types.nullOr lib.types.str) null;
-      pcapng_ring = freeform {
-        dir = opt (lib.types.nullOr lib.types.str) null;
-        persist = freeform {
-          dir = opt (lib.types.nullOr lib.types.str) null;
-        };
-      };
-    };
-  };
-
   formatScalar =
     v:
     if lib.isBool v then
@@ -81,6 +61,7 @@ let
     lib.concatMap (
       { name, value }:
       let
+        hasDot = lib.hasInfix "." name;
         fullKey =
           if name == "_" then
             prefix
@@ -90,7 +71,7 @@ let
             "${prefix}.${name}";
       in
       if isNestedAttrs value then
-        flattenAttrs fullKey value
+        map (e: e // { hasDot = e.hasDot || hasDot; }) (flattenAttrs fullKey value)
       else
         let
           isAppend = lib.hasSuffix "+" fullKey;
@@ -98,7 +79,7 @@ let
         in
         [
           {
-            inherit key value;
+            inherit key value hasDot;
             lowerKey = lib.toLower key;
             op = if isAppend then "+=" else "=";
           }
@@ -109,14 +90,16 @@ let
   toVals = e: map formatScalar (if lib.isList e.value then e.value else [ e.value ]);
   hasChars = chars: s: builtins.any (c: lib.hasInfix c s) chars;
 
-  hasInvalidScalar = builtins.any (s: s == "" || hasChars [ "\n" "\r" ] s) (
+  hasInvalidScalar = builtins.any (s: lib.trim s == "" || hasChars [ "\n" "\r" ] s) (
     lib.concatMap toVals activeEntries
   );
 
   hasInvalidKey = builtins.any (
     e:
-    e.key == ""
+    e.hasDot
+    || e.key == ""
     || lib.trim e.key != e.key
+    || lib.hasSuffix "+" e.key
     || hasChars [
       "="
       "#"
@@ -124,6 +107,10 @@ let
       "\r"
     ] e.key
   ) activeEntries;
+
+  hasInvalidOverride = builtins.any (s: lib.trim s == "" || hasChars [ "\n" "\r" ] s) (
+    cfg.overrideFiles ++ lib.optional (cfg.overrideDir != null) cfg.overrideDir
+  );
 
   assignKeys = map (e: e.lowerKey) (builtins.filter (e: e.op == "=") activeEntries);
   hasDuplicateKeys = builtins.length assignKeys != builtins.length (lib.unique assignKeys);
@@ -162,34 +149,51 @@ let
     in
     if s == "/" then "/" else lib.removeSuffix "/" s;
   isUnder = base: p: p == base || lib.hasPrefix "${base}/" p;
-  absPath = p: if p != null && lib.hasPrefix "/" p then normPath p else null;
 
   normDataDir = normPath cfg.dataDir;
   defaultDataDir = normDataDir == "/var/lib/kismet";
-  logPrefix = absPath cfg.settings.logging.prefix;
 
-  extraDirs = lib.unique (
+  expandOptPath =
+    p:
+    if p == null then
+      null
+    else if p == "%h" then
+      normDataDir
+    else if lib.hasPrefix "%h/" p then
+      normPath "${normDataDir}/${lib.removePrefix "%h/" p}"
+    else if lib.hasPrefix "/" p then
+      normPath p
+    else
+      null;
+
+  logPrefix = expandOptPath cfg.settings.logging.prefix;
+
+  extraWriteDirs = lib.unique (
     builtins.filter (p: p != null) [
       logPrefix
-      (absPath cfg.settings.logging.pcapng_ring.dir)
-      (absPath cfg.settings.logging.pcapng_ring.persist.dir)
+      (expandOptPath cfg.settings.logging.pcapng_ring.dir)
+      (expandOptPath cfg.settings.logging.pcapng_ring.persist.dir)
+      (expandOptPath cfg.settings.httpd.ssl.dir)
     ]
   );
 
   readWritePaths =
     lib.optional (!defaultDataDir) normDataDir
-    ++ builtins.filter (p: !(isUnder normDataDir p) && !(isUnder "/run/kismet" p)) extraDirs;
+    ++ builtins.filter (p: !(isUnder normDataDir p) && !(isUnder "/run/kismet" p)) extraWriteDirs;
 
-  # Kismet refuses to create logging.prefix; external ReadWritePaths also must exist before start.
-  tmpfileDirs = lib.unique (
-    readWritePaths
+  # Only create/chown dataDir (if non-default) and logging.prefix when strictly inside dataDir;
+  # never emit tmpfiles `d` on arbitrary external directories the operator owns.
+  tmpfileDirs =
+    lib.optional (!defaultDataDir) normDataDir
     ++ lib.optional (
-      logPrefix != null && logPrefix != normDataDir && !(isUnder "/run/kismet" logPrefix)
-    ) logPrefix
-  );
+      logPrefix != null && logPrefix != normDataDir && isUnder normDataDir logPrefix
+    ) logPrefix;
 
   needsHome = builtins.any (p: isUnder "/home" p || isUnder "/root" p || isUnder "/run/user" p) (
-    [ normDataDir ] ++ extraDirs
+    [ normDataDir ]
+    ++ extraWriteDirs
+    ++ cfg.overrideFiles
+    ++ lib.optional (cfg.overrideDir != null) cfg.overrideDir
   );
 
   capabilities = [
@@ -210,7 +214,7 @@ in
           pkgs.kismet
         else
           pkgs.callPackage ./package.nix packageArgs;
-      defaultText = lib.literalExpression "pkgs.callPackage ./package.nix { }";
+      defaultText = lib.literalExpression "if pkgs.kismet.passthru.fromKismetFlake or false then pkgs.kismet else pkgs.callPackage ./package.nix { ... }";
       description = ''
         The Kismet package to use. Uses `pkgs.kismet` when provided by this
         flake's overlay, otherwise builds from this flake against the system's
@@ -231,7 +235,10 @@ in
     };
 
     dataDir = lib.mkOption {
-      type = lib.types.path;
+      type = lib.types.pathWith {
+        inStore = false;
+        absolute = true;
+      };
       default = "/var/lib/kismet";
       description = "Kismet home and working directory (`--homedir` / `%h`).";
     };
@@ -258,16 +265,37 @@ in
       description = "Optional directory of `*.conf` files loaded via `config.opt_override_dir=` after `overrideFiles`.";
     };
 
-    settings = settingsOpt // {
-      description = ''
-        Kismet configuration rendered into `kismet_site.conf`.
-        Nested attribute sets flatten with `.`; `_` emits the parent key for
-        tree-group roots (`kismet.source.<label> = { _ = "wlan0"; ... }`);
-        lists emit repeated `key=val` lines; a trailing `+` emits `+=`;
-        `null` omits the key. `httpd.bind_address` defaults to `127.0.0.1`
-        and `httpd.port` defaults to `2501`.
-      '';
-    };
+    settings =
+      freeform {
+        httpd = freeform {
+          bind_address = opt lib.types.str "127.0.0.1";
+          port = opt lib.types.port 2501;
+          ssl = freeform {
+            enabled = opt (lib.types.nullOr lib.types.bool) null;
+            port = opt (lib.types.nullOr lib.types.port) null;
+            dir = opt (lib.types.nullOr lib.types.str) null;
+          };
+        };
+        logging = freeform {
+          prefix = opt (lib.types.nullOr lib.types.str) null;
+          pcapng_ring = freeform {
+            dir = opt (lib.types.nullOr lib.types.str) null;
+            persist = freeform {
+              dir = opt (lib.types.nullOr lib.types.str) null;
+            };
+          };
+        };
+      }
+      // {
+        description = ''
+          Kismet configuration rendered into `kismet_site.conf`.
+          Nested attribute sets flatten with `.`; `_` emits the parent key for
+          tree-group roots (`kismet.source.<label> = { _ = "wlan0"; ... }`);
+          lists emit repeated `key=val` lines; a trailing `+` emits `+=`;
+          `null` omits the key. `httpd.bind_address` defaults to `127.0.0.1`
+          and `httpd.port` defaults to `2501`.
+        '';
+      };
 
     extraConfig = lib.mkOption {
       type = lib.types.lines;
@@ -288,11 +316,15 @@ in
       }
       {
         assertion = !hasInvalidKey;
-        message = "services.kismet.settings keys must be non-empty, trimmed, and free of '=', '#', and line breaks";
+        message = "services.kismet.settings keys must use nested attributes (no '.' inside names), be non-empty, trimmed, and free of '=', '#', trailing '++', and line breaks";
       }
       {
         assertion = !hasInvalidScalar;
-        message = "services.kismet.settings values must be non-empty and free of line breaks";
+        message = "services.kismet.settings values must be non-empty (not whitespace-only) and free of line breaks";
+      }
+      {
+        assertion = !hasInvalidOverride;
+        message = "services.kismet.overrideFiles and overrideDir must be non-empty and free of line breaks";
       }
       {
         assertion = !hasDuplicateKeys;
@@ -343,9 +375,7 @@ in
         AmbientCapabilities = capabilities;
         LockPersonality = true;
         NoNewPrivileges = true;
-        PrivateDevices = false;
         PrivateTmp = true;
-        PrivateUsers = false;
         ProtectClock = true;
         ProtectControlGroups = true;
         ProtectHome = !needsHome;
