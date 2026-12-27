@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <termios.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
@@ -33,6 +34,11 @@ typedef struct {
     char *interface;
 
     speed_t baudrate;
+
+    bool auxadv;
+    bool scan_rsp;
+    bool coded;
+    uint16_t tx_pkt_counter;
 
     // we will keep a counter of empty length packets
     unsigned int error_ctr;
@@ -109,34 +115,109 @@ static int parse_baud(const char *str) {
     return (int) v;
 }
 
+/* Parse an optional boolean flag (true/false, case-insensitive). Returns 1 if
+ * valid (writing the parsed value or dfl when absent), or -1 on invalid text. */
+static int parse_bool_flag(char *definition, const char *flag, bool dfl, bool *out) {
+    char *placeholder = NULL;
+    int len;
+
+    *out = dfl;
+
+    len = cf_find_flag(&placeholder, flag, definition);
+    if (len < 0)
+        return 1;
+    if (len == 0)
+        return placeholder == NULL ? 1 : -1;
+
+    if (len == 4 && strncasecmp(placeholder, "true", 4) == 0) {
+        *out = true;
+        return 1;
+    }
+
+    if (len == 5 && strncasecmp(placeholder, "false", 5) == 0) {
+        *out = false;
+        return 1;
+    }
+
+    return -1;
+}
+
+/* Encode and write a host-to-sniffer UART command in SLIP framing.
+ * Caller must hold localnrf->serial_mutex. */
+static int nrf_write_cmd_locked(local_nrf_t *localnrf, uint8_t id,
+        const uint8_t *payload, uint8_t payload_len) {
+    uint8_t raw[NRF_HEADER_LEN + 32];
+    uint8_t slip[2 * sizeof(raw) + 2];
+    size_t raw_len, out = 0, off = 0;
+
+    if (payload_len > 32)
+        return -1;
+
+    /* Host->sniffer commands use the protocol v1 header layout across all
+     * Nordic sniffer firmware versions */
+    raw[0] = NRF_HEADER_LEN;
+    raw[1] = payload_len;
+    raw[2] = 0x01;
+    raw[3] = (uint8_t) (localnrf->tx_pkt_counter & 0xFF);
+    raw[4] = (uint8_t) ((localnrf->tx_pkt_counter >> 8) & 0xFF);
+    raw[5] = id;
+
+    if (payload_len > 0)
+        memcpy(raw + NRF_HEADER_LEN, payload, payload_len);
+
+    localnrf->tx_pkt_counter++;
+    raw_len = NRF_HEADER_LEN + payload_len;
+
+    slip[out++] = SLIP_START;
+    for (size_t i = 0; i < raw_len; i++) {
+        uint8_t b = raw[i];
+        if (b == SLIP_START) {
+            slip[out++] = SLIP_ESC;
+            slip[out++] = SLIP_ESC_START;
+        } else if (b == SLIP_END) {
+            slip[out++] = SLIP_ESC;
+            slip[out++] = SLIP_ESC_END;
+        } else if (b == SLIP_ESC) {
+            slip[out++] = SLIP_ESC;
+            slip[out++] = SLIP_ESC_ESC;
+        } else {
+            slip[out++] = b;
+        }
+    }
+    slip[out++] = SLIP_END;
+
+    while (off < out) {
+        ssize_t w = write(localnrf->fd, slip + off, out - off);
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w == 0) {
+            errno = EIO;
+            return -1;
+        }
+        if (w < 0)
+            return -1;
+        off += (size_t) w;
+    }
+
+    return 0;
+}
+
 bool ping_check(kis_capture_handler_t *caph) {
     local_nrf_t *localnrf = (local_nrf_t *) caph->userdata;
-    /**
-    PING_REQ = 0x0D
-    PING_RESP = 0x0E
-    **/
-    uint8_t buf[BUFFER_SIZE-1];
-    buf[0] = 0x0D;
+    uint8_t buf[BUFFER_SIZE - 1];
     uint16_t ctr = 0;
-    int8_t res = 0;
-    int8_t resp_len = 1;
+    ssize_t res = 0;
     bool found = false;
     pthread_mutex_lock(&(localnrf->serial_mutex));
 
     /* lets flush the buffer */
     tcflush(localnrf->fd, TCIOFLUSH);
-    /* we are transmitting something */
-    res = write(localnrf->fd, buf, 1);
-    if (res < 0) {
-        found = false;
-    }
-    if (resp_len > 0) {
+    if (nrf_write_cmd_locked(localnrf, PING_REQ, NULL, 0) == 0) {
         /* looking for a response */
         while (ctr < 5000) {
             usleep(25);
             memset(buf, 0x00, sizeof(buf));
-            found = false;
-            res = read(localnrf->fd, buf, BUFFER_SIZE-1);
+            res = read(localnrf->fd, buf, sizeof(buf));
             /* currently if we get something back that is fine and continue */
             if (res > 0) {
                 found = true;
@@ -357,6 +438,27 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         localnrf->baudrate = D_BAUDRATE;
     }
 
+    if (parse_bool_flag(definition, "auxadv", false, &localnrf->auxadv) < 0) {
+        snprintf(msg, STATUS_MAX,
+            "nrf51822 invalid auxadv= value in source definition (expected true or false)");
+        free(device);
+        return -1;
+    }
+
+    if (parse_bool_flag(definition, "scan_rsp", false, &localnrf->scan_rsp) < 0) {
+        snprintf(msg, STATUS_MAX,
+            "nrf51822 invalid scan_rsp= value in source definition (expected true or false)");
+        free(device);
+        return -1;
+    }
+
+    if (parse_bool_flag(definition, "coded", false, &localnrf->coded) < 0) {
+        snprintf(msg, STATUS_MAX,
+            "nrf51822 invalid coded= value in source definition (expected true or false)");
+        free(device);
+        return -1;
+    }
+
     /* Make a spoofed, but consistent, UUID based on the adler32 of the
      * interface name and the serial device */
 
@@ -434,6 +536,23 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 	}
 
 	tcflush(localnrf->fd, TCIFLUSH);
+
+	uint8_t scan_flags = 0;
+	if (localnrf->scan_rsp)
+		scan_flags |= NRF_SCAN_FIND_SCAN_RSP;
+	if (localnrf->auxadv)
+		scan_flags |= NRF_SCAN_FIND_AUX;
+	if (localnrf->coded)
+		scan_flags |= NRF_SCAN_CODED;
+
+	if (nrf_write_cmd_locked(localnrf, REQ_SCAN_CONT, &scan_flags, 1) < 0) {
+		snprintf(msg, STATUS_MAX, "%s failed to send scan command - %s",
+				localnrf->name, strerror(errno));
+		close(localnrf->fd);
+		localnrf->fd = -1;
+		pthread_mutex_unlock(&(localnrf->serial_mutex));
+		return -1;
+	}
 
 	pthread_mutex_unlock(&(localnrf->serial_mutex));
 

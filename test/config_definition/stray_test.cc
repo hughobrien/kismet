@@ -309,13 +309,14 @@ static void test_message_name() {
 
 // Every option name a capture tool or the server reads from a source definition.  Capture
 // tools: the names in
-//   git grep -ohE '(cf_find_flag|cf_count_flag|flag_true|flag_dup|cellat_flag_true|wired_find)\([^,]*, *"[A-Za-z0-9_]+"' -- 'capture_*'
+//   git grep -ohE '(cf_find_flag|cf_count_flag|flag_true|flag_dup|parse_bool_flag|cellat_flag_true|wired_find)\([^,]*, *"[A-Za-z0-9_]+"' -- 'capture_*'
 // plus the cell_diag option table (diag_optset.c); the server: get_definition_opt*,
 // has_definition_opt and last_wins on a literal, and datasource_channel_lock::hop_definition_keys.
 static constexpr std::string_view option_names[] = {
     "add_channels", "address", "atport", "auxadv", "backend", "band", "band24ghz", "band5ghz", "band6ghz", "bandlock",
     "baud", "baudrate", "biast", "biastgpio", "block_channels", "boardfile", "buffer_mb", "census", "channel",
-    "channel1", "channel2", "channel3", "channel_hop", "channel_hoprate", "channels", "clock_anchor_sec", "country",
+    "channel1", "channel2", "channel3", "channel_hop", "channel_hoprate", "channels", "clock_anchor_sec", "coded",
+    "country",
     "debug", "default_ht20", "defer", "device", "diagport", "disable_leds", "enabled", "expand_ht20", "f3", "fcsfail",
     "filter", "filter_address", "filter_interface", "filter_locals", "filter_mgmt", "firmware", "firmwaredir",
     "framing", "frequency", "gain", "gps", "gpsport", "gsmtap", "helper", "hop_mode", "hopgroup", "hopsync", "host",
@@ -323,7 +324,8 @@ static constexpr std::string_view option_names[] = {
     "info_antenna_gain", "info_antenna_orientation", "info_antenna_type", "interval", "mapping", "mask", "metagps",
     "mode", "name", "nas", "nativedecode", "nomask", "open", "pass_invalid", "password", "phy", "plcpfail", "port",
     "ppm", "ppm_error", "pps", "probe", "probe_interval", "profiles", "promisc", "protocols", "qsh", "rawlog",
-    "rawpackets", "realtime", "region", "replay", "retry", "sample", "scan", "script", "sierracnd", "snaplen", "spc",
+    "rawpackets", "realtime", "region", "replay", "retry", "sample", "scan", "scan_rsp", "script", "sierracnd",
+    "snaplen", "spc",
     "spectrum_interval", "split_same_sources", "statistics", "stats_interval", "strategy", "timestamp", "tls",
     "tls_ca_dir", "tls_ca_file", "tls_certfile", "tls_keyfile", "tls_keyfile_pw", "tls_psk", "topic",
     "truncate_data", "type", "usb", "user", "uuid", "verbose", "vht_channels", "vif", "widths",

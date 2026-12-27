@@ -80,6 +80,14 @@
 // PACKET ID
 #define EVENT_PACKET_ADVERTISING 0x02
 #define EVENT_PACKET_DATA        0x06
+#define REQ_SCAN_CONT            0x07
+#define PING_REQ                 0x0D
+#define PING_RESP                0x0E
+
+// REQ_SCAN_CONT scan option bits (protocol v3)
+#define NRF_SCAN_FIND_SCAN_RSP   (1 << 0)
+#define NRF_SCAN_FIND_AUX        (1 << 1)
+#define NRF_SCAN_CODED           (1 << 2)
 
 #define D_BAUDRATE B460800
 
